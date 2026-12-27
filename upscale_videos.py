@@ -83,10 +83,6 @@ def extract_video_path(result):
 
 
 def load_clips_for_machine(machine_id, total_machines):
-    """
-    Round 0: clips_list.json se sab clips
-    Retry round: retry_jobs me failed clips ki list, aur clips_work/clips se local file
-    """
     if RETRY_ROUND == 0:
         list_file = os.path.join(WORK_DIR, "clips_list.json")
         if not os.path.exists(list_file):
