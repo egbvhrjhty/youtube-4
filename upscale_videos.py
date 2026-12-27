@@ -1,4 +1,4 @@
-import os, sys, json, time, shutil, subprocess
+import os, sys, json, time, shutil, subprocess, glob
 from gradio_client import Client, handle_file
 from gradio_client.exceptions import AppError
 
@@ -11,6 +11,7 @@ SAVE_DIR = "upscaled_videos"
 WORK_DIR = "clips_work"
 CLIPS_DIR = os.path.join(WORK_DIR, "clips")
 FAILED_FILE = "failed_jobs.json"
+RETRY_JOBS_DIR = "retry_jobs"
 
 MAX_RETRIES = 5
 WAIT_SECONDS = 15
@@ -82,16 +83,29 @@ def extract_video_path(result):
 
 
 def load_clips_for_machine(machine_id, total_machines):
-    list_file = os.path.join(WORK_DIR, "clips_list.json")
-    if not os.path.exists(list_file):
-        raise RuntimeError(f"clips_list.json nahi mila: {list_file}")
+    """
+    Round 0: clips_list.json se sab clips
+    Retry round: retry_jobs me failed clips ki list, aur clips_work/clips se local file
+    """
+    if RETRY_ROUND == 0:
+        list_file = os.path.join(WORK_DIR, "clips_list.json")
+        if not os.path.exists(list_file):
+            raise RuntimeError(f"clips_list.json nahi mila: {list_file}")
+        clip_names = json.load(open(list_file, "r", encoding="utf-8"))
+    else:
+        files = glob.glob(os.path.join(RETRY_JOBS_DIR, "**", "failed_jobs.json"), recursive=True)
+        if not files:
+            raise RuntimeError("Retry round me failed_jobs.json nahi mila!")
+        data = json.load(open(files[0], "r", encoding="utf-8"))
+        clip_names = [item["block_id"] for item in data if item.get("block_id")]
 
-    clip_names = json.load(open(list_file, "r", encoding="utf-8"))
     all_clips = []
     for name in clip_names:
         local_path = os.path.join(CLIPS_DIR, f"{name}.mp4")
         if os.path.exists(local_path):
             all_clips.append({"block_id": name, "local_path": local_path})
+        else:
+            print(f"⚠️ Clip file missing: {local_path}")
 
     total = len(all_clips)
     print(f"📦 Total clips: {total} | Machine: {machine_id}/{total_machines}")
