@@ -18,11 +18,13 @@ on:
         type: string
 
 jobs:
-  # ---------- JOB 1: Vid Kraken se download + 5-sec split ----------
+  # ---------- JOB 1: Vid Kraken se download + 5-sec split (sirf round 0) ----------
   prepare:
+    if: inputs.retry_round == '0'
     runs-on: ubuntu-latest
     outputs:
       clip_count: ${{ steps.split.outputs.clip_count }}
+      clips_artifact: clips-round0
     steps:
       - uses: actions/checkout@v4
 
@@ -49,7 +51,6 @@ jobs:
           api_key = os.environ["VIDKRAKEN_API_KEY"]
           headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
 
-          # Step 1: Submit download job
           print("⬇️ Vid Kraken ko download job bhej rahe hain...")
           r = requests.post(
               "https://vidkraken.com/api/v2/download",
@@ -63,7 +64,6 @@ jobs:
           title = job.get("title", "?")
           print(f"✅ Job submitted: {job_id} | title: {title}")
 
-          # Step 2: Poll until COMPLETED
           download_url = None
           for attempt in range(1, 121):
               time.sleep(5)
@@ -86,7 +86,6 @@ jobs:
           if not download_url:
               raise SystemExit("❌ Download URL nahi mila (timeout)")
 
-          # Step 3: Download file from CDN
           print("⬇️ CDN se file download kar rahe hain...")
           with requests.get(download_url, stream=True, timeout=300) as resp:
               resp.raise_for_status()
@@ -96,7 +95,6 @@ jobs:
           size_mb = os.path.getsize("source.mp4") / 1024 / 1024
           print(f"✅ Downloaded: {size_mb:.1f} MB")
 
-          # Step 4: Split into 5-sec clips
           os.makedirs("clips", exist_ok=True)
           pattern = os.path.join("clips", "clip_%04d.mp4")
           cmd = [
@@ -135,34 +133,59 @@ jobs:
       - name: Upload clips artifact
         uses: actions/upload-artifact@v4
         with:
-          name: clips-round${{ inputs.retry_round }}
+          name: clips-round0
           path: |
             clips/
             clips_list.json
           if-no-files-found: error
 
-  # ---------- JOB 2: Setup (1 clip = 1 machine, total 26 jobs) ----------
+  # ---------- JOB 2: Setup (matrix calculate) ----------
   setup:
     needs: prepare
+    if: always() && (needs.prepare.result == 'success' || inputs.retry_round != '0')
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.calc.outputs.matrix }}
+      clip_count: ${{ steps.calc.outputs.clip_count }}
     steps:
+      - uses: actions/checkout@v4
+
+      - name: Download previous failed list (if retry)
+        if: inputs.retry_round != '0'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: failed-jobs-merged-round*
+          path: failed_prev
+        continue-on-error: true
+
       - name: Calculate machines
         id: calc
         env:
           CLIP_COUNT: ${{ needs.prepare.outputs.clip_count }}
+          RETRY_ROUND: ${{ inputs.retry_round }}
         run: |
           python3 -c '
-          import os, json
-          clips = int(os.environ.get("CLIP_COUNT", "0"))
+          import os, json, glob
+          retry = os.environ.get("RETRY_ROUND", "0")
+          if retry != "0":
+              # failed jobs JSON se clips count nikaalo
+              files = glob.glob("failed_prev/**/failed_jobs.json", recursive=True)
+              clips = 0
+              if files:
+                  data = json.load(open(files[0], "r", encoding="utf-8"))
+                  clips = len(data)
+              print(f"Retry round {retry} | Failed clips: {clips}")
+          else:
+              clips = int(os.environ.get("CLIP_COUNT", "0"))
+              print(f"Round 0 | Total clips: {clips}")
           machines = max(1, clips)
-          print(f"Clips: {clips} | Machines (jobs): {machines}")
+          print(f"Machines (jobs): {machines}")
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write(f"matrix={json.dumps(list(range(1, machines+1)))}\n")
+              out.write(f"clip_count={clips}\n")
           '
 
-  # ---------- JOB 3: Upscale (26 jobs, max 2 parallel) ----------
+  # ---------- JOB 3: Upscale (max-parallel 2) ----------
   upscale:
     needs: [prepare, setup]
     runs-on: ubuntu-latest
@@ -185,11 +208,28 @@ jobs:
           sudo apt-get install -y -qq ffmpeg
           pip install gradio_client requests
 
-      - name: Download clips artifact
+      - name: Download clips artifact (round 0)
+        if: inputs.retry_round == '0'
         uses: actions/download-artifact@v4
         with:
-          name: clips-round${{ inputs.retry_round }}
+          name: clips-round0
           path: clips_work
+
+      - name: Download retry jobs artifact (retry round)
+        if: inputs.retry_round != '0'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: failed-jobs-merged-round*
+          path: retry_jobs
+        continue-on-error: true
+
+      - name: Download clips artifact (for retry - needed for local files)
+        if: inputs.retry_round != '0'
+        uses: actions/download-artifact@v4
+        with:
+          name: clips-round0
+          path: clips_work
+        continue-on-error: true
 
       - name: Run upscale
         env:
@@ -216,6 +256,8 @@ jobs:
   collect_and_retry:
     needs: upscale
     runs-on: ubuntu-latest
+    outputs:
+      has_failures: ${{ steps.check.outputs.has_failures }}
     steps:
       - uses: actions/checkout@v4
 
@@ -234,6 +276,7 @@ jobs:
         continue-on-error: true
 
       - name: Merge failed jobs and trigger next round
+        id: check
         env:
           RUN_ID: ${{ inputs.run_id }}
           RETRY_ROUND: ${{ inputs.retry_round }}
@@ -261,13 +304,20 @@ jobs:
 
           print(f"🔎 Total merged failed: {len(merged)}")
           if len(merged) == 0:
-              print("🎉 Sab clips upscale ho gayi!")
+              print("🎉 Sab clips upscale ho gayi! Koi retry nahi.")
+              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                  out.write("has_failures=false\n")
               raise SystemExit(0)
 
           round_now = int(os.environ.get("RETRY_ROUND", "0"))
           if round_now >= 15:
               print("⚠️ Max 15 retry rounds. Remaining:", len(merged))
+              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                  out.write("has_failures=false\n")
               raise SystemExit(0)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write("has_failures=true\n")
 
           next_round = round_now + 1
           json.dump(merged, open("failed_jobs.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
@@ -308,9 +358,10 @@ jobs:
           path: failed_jobs.json
           if-no-files-found: ignore
 
-  # ---------- JOB 5: Merge (sab clips join + ZIP) ----------
+  # ---------- JOB 5: Merge (SIRF jab sab clips ready ho) ----------
   merge:
     needs: [upscale, collect_and_retry]
+    if: needs.collect_and_retry.outputs.has_failures == 'false'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -328,9 +379,12 @@ jobs:
 
       - name: Sort and merge clips
         run: |
-          ls -1 all_clips/*.mp4 2>/dev/null | sort > concat_list.txt || true
+          > concat_list.txt
+          for f in $(ls -1 all_clips/*.mp4 2>/dev/null | sort); do
+            echo "file '$f'" >> concat_list.txt
+          done
           echo "Clips to merge:"
-          wc -l concat_list.txt || true
+          cat concat_list.txt | wc -l || true
           if [ -s concat_list.txt ]; then
             ffmpeg -y -f concat -safe 0 -i concat_list.txt \
               -c copy final_upscaled.mp4 || \
