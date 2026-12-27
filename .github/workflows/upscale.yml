@@ -200,7 +200,7 @@ jobs:
   # ---------- JOB 3: Upscale (max-parallel 2) ----------
   upscale:
     needs: [prepare, setup]
-    if: needs.setup.outputs.clip_count > 0
+    if: always() && needs.setup.outputs.clip_count != '0' && needs.setup.outputs.clip_count != ''
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -263,6 +263,7 @@ jobs:
   # ---------- JOB 4: Collect failed + retry trigger ----------
   collect_and_retry:
     needs: upscale
+    if: always() && (needs.upscale.result == 'success' || needs.upscale.result == 'failure')
     runs-on: ubuntu-latest
     outputs:
       has_failures: ${{ steps.check.outputs.has_failures }}
@@ -373,7 +374,7 @@ jobs:
   # ---------- JOB 5: Merge (SIRF jab sab clips ready ho) ----------
   merge:
     needs: [upscale, collect_and_retry]
-    if: needs.collect_and_retry.outputs.has_failures == 'false'
+    if: always() && needs.collect_and_retry.result == 'success' && needs.collect_and_retry.outputs.has_failures == 'false'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
