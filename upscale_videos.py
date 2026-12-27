@@ -6,7 +6,7 @@ from gradio_client.exceptions import AppError
 RUN_ID = os.environ.get("RUN_ID", "run_unknown")
 YOUTUBE_URL = os.environ.get("YOUTUBE_URL", "").strip()
 RETRY_ROUND = int(os.environ.get("RETRY_ROUND", "0"))
-JOBS_FILE = os.environ.get("JOBS_FILE", "").strip()  # retry round me failed jobs ka local path
+JOBS_FILE = os.environ.get("JOBS_FILE", "").strip()
 
 # ---------- CONFIG ----------
 SPACE_ID = "Upsampler/relayvsr"
@@ -133,35 +133,25 @@ def extract_video_path(result):
 
 
 def load_clips_for_machine(machine_id, total_machines):
-    """
-    Round 0: YouTube download + split, phir machine_id ke hisaab se clips assign.
-    Retry round: JOBS_FILE se failed clips load, phir wahi assign logic.
-    """
     if RETRY_ROUND == 0:
         video_path = os.path.join(INPUT_DIR, "source.mp4")
         download_youtube(YOUTUBE_URL, video_path)
         clips = split_into_clips(video_path)
-        # clip name se list banao
         all_clips = [{"block_id": os.path.basename(c).replace(".mp4", ""), "local_path": c} for c in clips]
     else:
         if not JOBS_FILE or not os.path.exists(JOBS_FILE):
             raise RuntimeError(f"Retry round {RETRY_ROUND} me JOBS_FILE nahi mila: {JOBS_FILE}")
         data = json.load(open(JOBS_FILE, "r", encoding="utf-8"))
-        all_clips = []
-        for item in data:
-            # failed jobs me block_id + local_path (clips/ se) hoga
-            # retry me clip file maujood nahi hogi — phir se download+split karna padega
-            all_clips.append(item)
-        # retry me bhi source video download + split karo taaki clip files mile
         video_path = os.path.join(INPUT_DIR, "source.mp4")
         if not os.path.exists(video_path):
             download_youtube(YOUTUBE_URL, video_path)
         clips = split_into_clips(video_path)
         clip_map = {os.path.basename(c).replace(".mp4", ""): c for c in clips}
-        for item in all_clips:
+        all_clips = []
+        for item in data:
             bid = item.get("block_id")
-            item["local_path"] = clip_map.get(bid)
-        all_clips = [c for c in all_clips if c.get("local_path")]
+            if bid in clip_map:
+                all_clips.append({"block_id": bid, "local_path": clip_map[bid]})
 
     total = len(all_clips)
     print(f"📦 Total clips: {total} | Machine: {machine_id}/{total_machines}")
@@ -173,6 +163,10 @@ def load_clips_for_machine(machine_id, total_machines):
 def main():
     machine_id = int(sys.argv[1]) if len(sys.argv) > 1 else 1
     total_machines = int(sys.argv[2]) if len(sys.argv) > 2 else 1
+
+    if not YOUTUBE_URL:
+        print("❌ YOUTUBE_URL missing!")
+        sys.exit(1)
 
     my_clips = load_clips_for_machine(machine_id, total_machines)
     client = make_client()
