@@ -16,19 +16,19 @@ on:
         required: false
         default: "0"
         type: string
-      retry_jobs_file:
-        description: "(internal) failed jobs artifact name"
-        required: false
-        default: ""
-        type: string
 
 jobs:
-  setup:
+  # ---------- JOB 1: YouTube download + 5-sec split ----------
+  prepare:
     runs-on: ubuntu-latest
     outputs:
-      matrix: ${{ steps.calc.outputs.matrix }}
+      clip_count: ${{ steps.split.outputs.clip_count }}
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
 
       - name: Install yt-dlp + ffmpeg
         run: |
@@ -36,60 +36,136 @@ jobs:
           sudo apt-get install -y -qq ffmpeg
           pip install yt-dlp
 
-      - name: Calculate machines
-        id: calc
+      - name: Write cookies
+        env:
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
+        run: |
+          if [ -n "$YT_COOKIES" ]; then
+            printf '%s' "$YT_COOKIES" > cookies.txt
+            echo "✅ cookies.txt likha ($(wc -l < cookies.txt) lines)"
+          else
+            echo "⚠️ YT_COOKIES secret nahi hai — cookies ke bina try"
+          fi
+
+      - name: Download YouTube + split into 5-sec clips
+        id: split
         env:
           YOUTUBE_URL: ${{ inputs.youtube_url }}
         run: |
           python3 -c '
-          import subprocess, math, json, os
+          import os, subprocess, glob, json
 
           url = os.environ["YOUTUBE_URL"]
-          duration = None
+          cookies = "cookies.txt" if os.path.exists("cookies.txt") else None
 
-          # Method 1: --print duration
-          try:
-              r = subprocess.run(
-                  ["yt-dlp", "--no-warnings", "--print", "duration", url],
-                  capture_output=True, text=True, timeout=180
-              )
-              out = r.stdout.strip().splitlines()
-              if out and out[0].strip():
-                  duration = float(out[0].strip())
-          except Exception as e:
-              print("Method 1 fail:", e)
+          def build_cmd(strategy):
+              base = [
+                  "yt-dlp",
+                  "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+                  "--merge-output-format", "mp4",
+                  "--no-warnings",
+                  "-o", "source.mp4",
+              ]
+              if cookies:
+                  base += ["--cookies", cookies]
+              if strategy == 1:
+                  base += ["--extractor-args", "youtube:player_client=android,web"]
+              elif strategy == 2:
+                  base += ["--extractor-args", "youtube:player_client=tv_embedded"]
+              elif strategy == 3:
+                  base += ["--extractor-args", "youtube:player_client=ios"]
+              elif strategy == 4:
+                  base += [
+                      "--user-agent",
+                      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                      "--referer", "https://www.youtube.com/",
+                      "--extractor-args", "youtube:player_client=web",
+                  ]
+              base += [url]
+              return base
 
-          # Method 2: --dump-json fallback
-          if duration is None:
-              try:
-                  r = subprocess.run(
-                      ["yt-dlp", "--no-warnings", "--dump-json", url],
-                      capture_output=True, text=True, timeout=180
-                  )
-                  for line in r.stdout.splitlines():
-                      if line.strip().startswith("{"):
-                          info = json.loads(line)
-                          if info.get("duration"):
-                              duration = float(info["duration"])
-                              break
-              except Exception as e:
-                  print("Method 2 fail:", e)
+          downloaded = False
+          for s in range(1, 5):
+              print(f"⬇️ Download try {s}/4...")
+              r = subprocess.run(build_cmd(s), capture_output=True, text=True)
+              if r.returncode == 0 and os.path.exists("source.mp4"):
+                  print(f"✅ Downloaded: {os.path.getsize(\"source.mp4\")/1024/1024:.1f} MB")
+                  downloaded = True
+                  break
+              print(f"   ⚠️ Try {s} fail: {r.stderr[-200:]}")
 
-          # Fallback
-          if duration is None or duration <= 0:
-              print("⚠️ Duration nahi mila — default 2 machines")
-              machines = 2
-          else:
-              clips = math.ceil(duration / 5)
-              machines = min(2, max(1, clips))
-              print(f"Duration: {duration:.0f}s | Clips: {clips} | Machines: {machines}")
+          if not downloaded:
+              raise SystemExit("❌ Sab download strategies fail — cookies check karo")
 
+          # Split into 5-sec clips
+          os.makedirs("clips", exist_ok=True)
+          pattern = os.path.join("clips", "clip_%04d.mp4")
+          cmd = [
+              "ffmpeg", "-y", "-i", "source.mp4",
+              "-c", "copy", "-map", "0",
+              "-f", "segment", "-segment_time", "5",
+              "-reset_timestamps", "1",
+              pattern,
+          ]
+          r = subprocess.run(cmd, capture_output=True, text=True)
+          if r.returncode != 0:
+              print("⚠️ copy split fail, re-encode...")
+              cmd = [
+                  "ffmpeg", "-y", "-i", "source.mp4",
+                  "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+                  "-c:a", "aac", "-b:a", "128k",
+                  "-f", "segment", "-segment_time", "5",
+                  "-reset_timestamps", "1",
+                  pattern,
+              ]
+              r = subprocess.run(cmd, capture_output=True, text=True)
+              if r.returncode != 0:
+                  print("STDERR:", r.stderr[-800:])
+                  raise SystemExit("split fail")
+
+          clips = sorted(glob.glob("clips/*.mp4"))
+          print(f"✂️ {len(clips)} clips bane")
+
+          clip_list = [os.path.basename(c).replace(".mp4", "") for c in clips]
+          json.dump(clip_list, open("clips_list.json", "w"), ensure_ascii=False, indent=2)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"clip_count={len(clips)}\n")
+          '
+
+      - name: Upload clips artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: clips-round${{ inputs.retry_round }}
+          path: |
+            clips/
+            clips_list.json
+          if-no-files-found: error
+
+  # ---------- JOB 2: Setup (matrix calculate) ----------
+  setup:
+    needs: prepare
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.calc.outputs.matrix }}
+    steps:
+      - name: Calculate machines
+        id: calc
+        env:
+          CLIP_COUNT: ${{ needs.prepare.outputs.clip_count }}
+        run: |
+          python3 -c '
+          import os, json
+          clips = int(os.environ.get("CLIP_COUNT", "0"))
+          machines = min(2, max(1, clips))
+          print(f"Clips: {clips} | Machines: {machines}")
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write(f"matrix={json.dumps(list(range(1, machines+1)))}\n")
           '
 
+  # ---------- JOB 3: Upscale (max-parallel 2) ----------
   upscale:
-    needs: setup
+    needs: [prepare, setup]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -108,22 +184,17 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg
-          pip install yt-dlp gradio_client requests
+          pip install gradio_client requests
 
-      - name: Download retry jobs artifact (if retry round)
-        if: inputs.retry_round != '0'
+      - name: Download clips artifact
         uses: actions/download-artifact@v4
         with:
-          name: ${{ inputs.retry_jobs_file }}
-          path: retry_jobs
-        continue-on-error: true
+          name: clips-round${{ inputs.retry_round }}
+          path: clips_work
 
       - name: Run upscale
         env:
-          YOUTUBE_URL: ${{ inputs.youtube_url }}
-          RUN_ID: ${{ inputs.run_id }}
           RETRY_ROUND: ${{ inputs.retry_round }}
-          JOBS_FILE: ${{ inputs.retry_round != '0' && 'retry_jobs/failed_jobs.json' || '' }}
         run: |
           python upscale_videos.py ${{ matrix.machine_id }} ${{ strategy.job-total }}
 
@@ -142,52 +213,9 @@ jobs:
           path: failed_jobs.json
           if-no-files-found: ignore
 
-  merge:
-    needs: [setup, upscale]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install ffmpeg
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
-
-      - name: Download all upscaled clips
-        uses: actions/download-artifact@v4
-        with:
-          pattern: upscaled-clips-*
-          path: all_clips
-          merge-multiple: true
-        continue-on-error: true
-
-      - name: Sort and merge clips
-        run: |
-          ls -1 all_clips/*.mp4 2>/dev/null | sort > concat_list.txt || true
-          echo "Clips to merge:"
-          wc -l concat_list.txt || true
-          if [ -s concat_list.txt ]; then
-            ffmpeg -y -f concat -safe 0 -i concat_list.txt \
-              -c copy final_upscaled.mp4 || \
-            ffmpeg -y -f concat -safe 0 -i concat_list.txt \
-              -c:v libx264 -preset fast -crf 18 \
-              -c:a aac -b:a 128k final_upscaled.mp4
-            ls -lh final_upscaled.mp4
-          fi
-
-      - name: Create ZIP
-        run: |
-          if [ -f final_upscaled.mp4 ]; then
-            zip -r upscaled_final_round${{ inputs.retry_round }}.zip final_upscaled.mp4
-          fi
-
-      - name: Upload final ZIP
-        uses: actions/upload-artifact@v4
-        with:
-          name: upscaled-final-zip-round-${{ inputs.retry_round }}
-          path: upscaled_final_round${{ inputs.retry_round }}.zip
-          if-no-files-found: ignore
-
+  # ---------- JOB 4: Collect failed + retry trigger ----------
   collect_and_retry:
-    needs: [upscale, merge]
+    needs: upscale
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -240,9 +268,8 @@ jobs:
               raise SystemExit(0)
 
           next_round = round_now + 1
-          out_file = "failed_jobs.json"
-          json.dump(merged, open(out_file, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-          print(f"📝 {out_file} ready ({len(merged)} jobs)")
+          json.dump(merged, open("failed_jobs.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+          print(f"📝 failed_jobs.json ready ({len(merged)} jobs)")
 
           token = os.environ.get("GH_PAT", "").strip()
           if not token:
@@ -262,7 +289,6 @@ jobs:
                   "youtube_url": os.environ["YOUTUBE_URL"],
                   "run_id": os.environ["RUN_ID"],
                   "retry_round": str(next_round),
-                  "retry_jobs_file": f"failed-jobs-merged-round{round_now}",
               },
           }
           r = requests.post(api, headers=headers, json=payload, timeout=60)
@@ -278,4 +304,49 @@ jobs:
         with:
           name: failed-jobs-merged-round${{ inputs.retry_round }}
           path: failed_jobs.json
+          if-no-files-found: ignore
+
+  # ---------- JOB 5: Merge (sab clips join + ZIP) ----------
+  merge:
+    needs: [upscale, collect_and_retry]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+
+      - name: Download all upscaled clips (sab rounds)
+        uses: actions/download-artifact@v4
+        with:
+          pattern: upscaled-clips-*
+          path: all_clips
+          merge-multiple: true
+        continue-on-error: true
+
+      - name: Sort and merge clips
+        run: |
+          ls -1 all_clips/*.mp4 2>/dev/null | sort > concat_list.txt || true
+          echo "Clips to merge:"
+          wc -l concat_list.txt || true
+          if [ -s concat_list.txt ]; then
+            ffmpeg -y -f concat -safe 0 -i concat_list.txt \
+              -c copy final_upscaled.mp4 || \
+            ffmpeg -y -f concat -safe 0 -i concat_list.txt \
+              -c:v libx264 -preset fast -crf 18 \
+              -c:a aac -b:a 128k final_upscaled.mp4
+            ls -lh final_upscaled.mp4
+          fi
+
+      - name: Create ZIP
+        run: |
+          if [ -f final_upscaled.mp4 ]; then
+            zip -r upscaled_final_round${{ inputs.retry_round }}.zip final_upscaled.mp4
+          fi
+
+      - name: Upload final ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: upscaled-final-zip-round-${{ inputs.retry_round }}
+          path: upscaled_final_round${{ inputs.retry_round }}.zip
           if-no-files-found: ignore
