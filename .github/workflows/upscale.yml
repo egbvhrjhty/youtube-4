@@ -1,28 +1,3 @@
-name: YouTube 4x Upscaler (5-sec clips)
-
-on:
-  workflow_dispatch:
-    inputs:
-      youtube_url:
-        description: "YouTube video link"
-        required: true
-        type: string
-      run_id:
-        description: "Run ID"
-        required: true
-        type: string
-      retry_round:
-        description: "Retry round"
-        required: false
-        default: "0"
-        type: string
-      retry_jobs_file:
-        description: "(internal) failed jobs JSON artifact name"
-        required: false
-        default: ""
-        type: string
-
-jobs:
   setup:
     runs-on: ubuntu-latest
     outputs:
@@ -40,217 +15,51 @@ jobs:
         id: calc
         env:
           YOUTUBE_URL: ${{ inputs.youtube_url }}
-          RETRY_ROUND: ${{ inputs.retry_round }}
         run: |
           python3 -c '
           import subprocess, math, json, os
+
           url = os.environ["YOUTUBE_URL"]
-          r = subprocess.run(["yt-dlp", "--get-duration", url], capture_output=True, text=True)
-          dur_str = r.stdout.strip()
-          parts = dur_str.split(":")
-          if len(parts) == 3:
-              total = int(parts[0])*3600 + int(parts[1])*60 + int(parts[2])
-          elif len(parts) == 2:
-              total = int(parts[0])*60 + int(parts[1])
+          duration = None
+
+          # Method 1: --print duration (reliable)
+          try:
+              r = subprocess.run(
+                  ["yt-dlp", "--no-warnings", "--print", "duration", url],
+                  capture_output=True, text=True, timeout=120
+              )
+              out = r.stdout.strip().splitlines()
+              if out and out[0].strip():
+                  duration = float(out[0].strip())
+          except Exception as e:
+              print("Method 1 fail:", e)
+
+          # Method 2: --dump-json fallback
+          if duration is None:
+              try:
+                  r = subprocess.run(
+                      ["yt-dlp", "--no-warnings", "--dump-json", url],
+                      capture_output=True, text=True, timeout=120
+                  )
+                  for line in r.stdout.splitlines():
+                      if line.strip().startswith("{"):
+                          import json as _j
+                          info = _j.loads(line)
+                          if info.get("duration"):
+                              duration = float(info["duration"])
+                              break
+              except Exception as e:
+                  print("Method 2 fail:", e)
+
+          # Fallback: duration nahi mila to 2 machines
+          if duration is None or duration <= 0:
+              print("⚠️ Duration nahi mila — default 2 machines use karenge")
+              machines = 2
           else:
-              total = int(float(parts[0]))
-          clips = math.ceil(total / 5)
-          machines = min(2, max(1, clips))
-          print(f"Duration: {total}s | Clips: {clips} | Machines: {machines}")
+              clips = math.ceil(duration / 5)
+              machines = min(2, max(1, clips))
+              print(f"Duration: {duration:.0f}s | Clips: {clips} | Machines: {machines}")
+
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write(f"matrix={json.dumps(list(range(1, machines+1)))}\n")
           '
-
-  upscale:
-    needs: setup
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        machine_id: ${{ fromJson(needs.setup.outputs.matrix) }}
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.10'
-
-      - name: Install dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg
-          pip install yt-dlp gradio_client requests
-
-      - name: Download retry jobs artifact (if retry round)
-        if: inputs.retry_round != '0'
-        uses: actions/download-artifact@v4
-        with:
-          name: ${{ inputs.retry_jobs_file }}
-          path: retry_jobs
-        continue-on-error: true
-
-      - name: Run upscale
-        env:
-          YOUTUBE_URL: ${{ inputs.youtube_url }}
-          RUN_ID: ${{ inputs.run_id }}
-          RETRY_ROUND: ${{ inputs.retry_round }}
-          JOBS_FILE: ${{ inputs.retry_round != '0' && 'retry_jobs/failed_jobs.json' || '' }}
-        run: |
-          python upscale_videos.py ${{ matrix.machine_id }} ${{ strategy.job-total }}
-
-      - name: Upload upscaled clips
-        uses: actions/upload-artifact@v4
-        with:
-          name: upscaled-clips-round${{ inputs.retry_round }}-${{ matrix.machine_id }}
-          path: upscaled_videos/
-          if-no-files-found: ignore
-
-      - name: Upload failed jobs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: failed-jobs-round${{ inputs.retry_round }}-${{ matrix.machine_id }}
-          path: failed_jobs.json
-          if-no-files-found: ignore
-
-  merge:
-    needs: [setup, upscale]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install ffmpeg
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
-
-      - name: Download all upscaled clips (sab rounds)
-        uses: actions/download-artifact@v4
-        with:
-          pattern: upscaled-clips-*
-          path: all_clips
-          merge-multiple: true
-        continue-on-error: true
-
-      - name: Sort and merge clips
-        run: |
-          ls -1 all_clips/*.mp4 2>/dev/null | sort > concat_list.txt || true
-          echo "Clips to merge:"
-          wc -l concat_list.txt || true
-          if [ -s concat_list.txt ]; then
-            ffmpeg -y -f concat -safe 0 -i concat_list.txt \
-              -c copy final_upscaled.mp4 || \
-            ffmpeg -y -f concat -safe 0 -i concat_list.txt \
-              -c:v libx264 -preset fast -crf 18 \
-              -c:a aac -b:a 128k final_upscaled.mp4
-            ls -lh final_upscaled.mp4
-          fi
-
-      - name: Create ZIP
-        run: |
-          if [ -f final_upscaled.mp4 ]; then
-            zip -r upscaled_final_round${{ inputs.retry_round }}.zip final_upscaled.mp4
-          fi
-
-      - name: Upload final ZIP
-        uses: actions/upload-artifact@v4
-        with:
-          name: upscaled-final-zip-round-${{ inputs.retry_round }}
-          path: upscaled_final_round${{ inputs.retry_round }}.zip
-          if-no-files-found: ignore
-
-  collect_and_retry:
-    needs: [upscale, merge]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.10'
-
-      - name: Download all failed jobs
-        uses: actions/download-artifact@v4
-        with:
-          pattern: failed-jobs-round${{ inputs.retry_round }}-*
-          path: failed
-        continue-on-error: true
-
-      - name: Merge failed jobs and trigger next round
-        env:
-          RUN_ID: ${{ inputs.run_id }}
-          RETRY_ROUND: ${{ inputs.retry_round }}
-          GH_PAT: ${{ secrets.GH_PAT }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          YOUTUBE_URL: ${{ inputs.youtube_url }}
-        run: |
-          python3 -c '
-          import os, glob, json, requests
-
-          files = glob.glob("failed/**/failed_jobs.json", recursive=True)
-          print(f"🔎 Failed files mile: {len(files)}")
-          merged = []
-          seen = set()
-          for f in files:
-              try:
-                  data = json.load(open(f, "r", encoding="utf-8"))
-                  for item in data:
-                      key = item.get("block_id") if isinstance(item, dict) else str(item)
-                      if key not in seen:
-                          seen.add(key)
-                          merged.append(item)
-              except Exception as e:
-                  print("Skip", f, e)
-
-          print(f"🔎 Total merged failed: {len(merged)}")
-          if len(merged) == 0:
-              print("🎉 Sab clips upscale ho gayi! Koi failed nahi.")
-              raise SystemExit(0)
-
-          round_now = int(os.environ.get("RETRY_ROUND", "0"))
-          if round_now >= 15:
-              print("⚠️ Max 15 retry rounds. Remaining:", len(merged))
-              raise SystemExit(0)
-
-          next_round = round_now + 1
-          # merged failed jobs ko local file me save karo
-          out_file = "failed_jobs.json"
-          json.dump(merged, open(out_file, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-          print(f"📝 {out_file} ready ({len(merged)} jobs)")
-
-          # GH_PAT se next round trigger
-          token = os.environ.get("GH_PAT", "").strip()
-          if not token:
-              print("❌ GH_PAT missing!")
-              raise SystemExit(1)
-
-          repo = os.environ["GITHUB_REPOSITORY"]
-          api = f"https://api.github.com/repos/{repo}/actions/workflows/upscale.yml/dispatches"
-          headers = {
-              "Authorization": f"Bearer {token}",
-              "Accept": "application/vnd.github+json",
-              "X-GitHub-Api-Version": "2022-11-28",
-          }
-          payload = {
-              "ref": "main",
-              "inputs": {
-                  "youtube_url": os.environ["YOUTUBE_URL"],
-                  "run_id": os.environ["RUN_ID"],
-                  "retry_round": str(next_round),
-                  "retry_jobs_file": "failed-jobs-merged",  # placeholder
-              },
-          }
-          r = requests.post(api, headers=headers, json=payload, timeout=60)
-          print(f"🚀 Trigger response: {r.status_code} | {r.text[:200]}")
-          if r.status_code not in (200, 204):
-              raise SystemExit(1)
-          print(f"✅ Round {next_round} triggered!")
-          '
-
-      - name: Upload merged failed jobs for next round
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: failed-jobs-merged-round${{ inputs.retry_round }}
-          path: failed_jobs.json
-          if-no-files-found: ignore
