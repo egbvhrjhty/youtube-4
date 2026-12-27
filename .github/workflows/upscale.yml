@@ -89,7 +89,8 @@ jobs:
               print(f"⬇️ Download try {s}/4...")
               r = subprocess.run(build_cmd(s), capture_output=True, text=True)
               if r.returncode == 0 and os.path.exists("source.mp4"):
-                  print(f"✅ Downloaded: {os.path.getsize(\"source.mp4\")/1024/1024:.1f} MB")
+                  size_mb = os.path.getsize("source.mp4") / 1024 / 1024
+                  print(f"✅ Downloaded: {size_mb:.1f} MB")
                   downloaded = True
                   break
               print(f"   ⚠️ Try {s} fail: {r.stderr[-200:]}")
