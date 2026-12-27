@@ -48,7 +48,7 @@ jobs:
           api_key = os.environ["VIDKRAKEN_API_KEY"]
           headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
 
-          # Step 1: Submit download job (1080p)
+          # Step 1: Submit download job
           print("⬇️ Vid Kraken ko download job bhej rahe hain...")
           r = requests.post(
               "https://vidkraken.com/api/v2/download",
@@ -59,11 +59,12 @@ jobs:
           r.raise_for_status()
           job = r.json()
           job_id = job.get("jobId")
-          print(f"✅ Job submitted: {job_id} | title: {job.get(\"title\", \"?\")}")
+          title = job.get("title", "?")
+          print(f"✅ Job submitted: {job_id} | title: {title}")
 
           # Step 2: Poll until COMPLETED
           download_url = None
-          for attempt in range(1, 121):  # max 10 min (5s * 120)
+          for attempt in range(1, 121):
               time.sleep(5)
               s = requests.get(
                   f"https://vidkraken.com/api/v2/download/{job_id}",
@@ -78,7 +79,8 @@ jobs:
                   download_url = status.get("downloadUrl")
                   break
               if st == "FAILED":
-                  raise SystemExit(f"❌ Vid Kraken job fail: {status.get(\"errorCode\")}")
+                  err = status.get("errorCode")
+                  raise SystemExit(f"❌ Vid Kraken job fail: {err}")
 
           if not download_url:
               raise SystemExit("❌ Download URL nahi mila (timeout)")
