@@ -1,73 +1,22 @@
-import os, sys, json, time, math, shutil, subprocess, requests
+import os, sys, json, time, shutil, subprocess
 from gradio_client import Client, handle_file
 from gradio_client.exceptions import AppError
 
 # ---------- ENV ----------
-RUN_ID = os.environ.get("RUN_ID", "run_unknown")
-YOUTUBE_URL = os.environ.get("YOUTUBE_URL", "").strip()
 RETRY_ROUND = int(os.environ.get("RETRY_ROUND", "0"))
-JOBS_FILE = os.environ.get("JOBS_FILE", "").strip()
 
 # ---------- CONFIG ----------
 SPACE_ID = "Upsampler/relayvsr"
 SAVE_DIR = "upscaled_videos"
-INPUT_DIR = "input_videos"
-CLIPS_DIR = "clips"
+WORK_DIR = "clips_work"
+CLIPS_DIR = os.path.join(WORK_DIR, "clips")
 FAILED_FILE = "failed_jobs.json"
 
-CLIP_SECONDS = 5
 MAX_RETRIES = 5
 WAIT_SECONDS = 15
 SCALE = "4x"
 
-for d in [SAVE_DIR, INPUT_DIR, CLIPS_DIR]:
-    os.makedirs(d, exist_ok=True)
-
-
-def download_youtube(url, out_path):
-    print(f"⬇️ YouTube download: {url}")
-    cmd = [
-        "yt-dlp",
-        "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-        "--merge-output-format", "mp4",
-        "-o", out_path,
-        url,
-    ]
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    if r.returncode != 0 or not os.path.exists(out_path):
-        raise RuntimeError(f"yt-dlp fail: {r.stderr[-300:]}")
-    print(f"✅ Downloaded: {out_path} ({os.path.getsize(out_path)/1024/1024:.1f} MB)")
-    return out_path
-
-
-def split_into_clips(video_path):
-    for f in os.listdir(CLIPS_DIR):
-        os.remove(os.path.join(CLIPS_DIR, f))
-    pattern = os.path.join(CLIPS_DIR, "clip_%04d.mp4")
-    cmd = [
-        "ffmpeg", "-y", "-i", video_path,
-        "-c", "copy", "-map", "0",
-        "-f", "segment", "-segment_time", str(CLIP_SECONDS),
-        "-reset_timestamps", "1",
-        pattern,
-    ]
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    if r.returncode != 0:
-        print("⚠️ copy split fail, re-encode...")
-        cmd = [
-            "ffmpeg", "-y", "-i", video_path,
-            "-c:v", "libx264", "-preset", "fast", "-crf", "18",
-            "-c:a", "aac", "-b:a", "128k",
-            "-f", "segment", "-segment_time", str(CLIP_SECONDS),
-            "-reset_timestamps", "1",
-            pattern,
-        ]
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        if r.returncode != 0:
-            raise RuntimeError(f"Split fail: {r.stderr[-300:]}")
-    clips = sorted(os.path.join(CLIPS_DIR, f) for f in os.listdir(CLIPS_DIR) if f.endswith(".mp4"))
-    print(f"✂️ {len(clips)} clips bane ({CLIP_SECONDS}s each)")
-    return clips
+os.makedirs(SAVE_DIR, exist_ok=True)
 
 
 def make_client():
@@ -105,7 +54,7 @@ def prep_input_for_4k_cap(local_in, clip_id):
     scale_factor = min(MAX_W / out_w, MAX_H / out_h)
     new_w = max(2, int(w * scale_factor) // 2 * 2)
     new_h = max(2, int(h * scale_factor) // 2 * 2)
-    adjusted = os.path.join(INPUT_DIR, f"{clip_id}_4k_fit.mp4")
+    adjusted = os.path.join(WORK_DIR, f"{clip_id}_4k_fit.mp4")
     print(f"   📐 4x output {out_w}x{out_h} > 4K — input {new_w}x{new_h}")
     cmd = [
         "ffmpeg", "-y", "-i", local_in,
@@ -133,25 +82,16 @@ def extract_video_path(result):
 
 
 def load_clips_for_machine(machine_id, total_machines):
-    if RETRY_ROUND == 0:
-        video_path = os.path.join(INPUT_DIR, "source.mp4")
-        download_youtube(YOUTUBE_URL, video_path)
-        clips = split_into_clips(video_path)
-        all_clips = [{"block_id": os.path.basename(c).replace(".mp4", ""), "local_path": c} for c in clips]
-    else:
-        if not JOBS_FILE or not os.path.exists(JOBS_FILE):
-            raise RuntimeError(f"Retry round {RETRY_ROUND} me JOBS_FILE nahi mila: {JOBS_FILE}")
-        data = json.load(open(JOBS_FILE, "r", encoding="utf-8"))
-        video_path = os.path.join(INPUT_DIR, "source.mp4")
-        if not os.path.exists(video_path):
-            download_youtube(YOUTUBE_URL, video_path)
-        clips = split_into_clips(video_path)
-        clip_map = {os.path.basename(c).replace(".mp4", ""): c for c in clips}
-        all_clips = []
-        for item in data:
-            bid = item.get("block_id")
-            if bid in clip_map:
-                all_clips.append({"block_id": bid, "local_path": clip_map[bid]})
+    list_file = os.path.join(WORK_DIR, "clips_list.json")
+    if not os.path.exists(list_file):
+        raise RuntimeError(f"clips_list.json nahi mila: {list_file}")
+
+    clip_names = json.load(open(list_file, "r", encoding="utf-8"))
+    all_clips = []
+    for name in clip_names:
+        local_path = os.path.join(CLIPS_DIR, f"{name}.mp4")
+        if os.path.exists(local_path):
+            all_clips.append({"block_id": name, "local_path": local_path})
 
     total = len(all_clips)
     print(f"📦 Total clips: {total} | Machine: {machine_id}/{total_machines}")
@@ -163,10 +103,6 @@ def load_clips_for_machine(machine_id, total_machines):
 def main():
     machine_id = int(sys.argv[1]) if len(sys.argv) > 1 else 1
     total_machines = int(sys.argv[2]) if len(sys.argv) > 2 else 1
-
-    if not YOUTUBE_URL:
-        print("❌ YOUTUBE_URL missing!")
-        sys.exit(1)
 
     my_clips = load_clips_for_machine(machine_id, total_machines)
     client = make_client()
