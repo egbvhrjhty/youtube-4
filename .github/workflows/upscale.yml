@@ -18,7 +18,7 @@ on:
         type: string
 
 jobs:
-  # ---------- JOB 1: YouTube download + 5-sec split ----------
+  # ---------- JOB 1: Vid Kraken se download + 5-sec split ----------
   prepare:
     runs-on: ubuntu-latest
     outputs:
@@ -30,75 +30,70 @@ jobs:
         with:
           python-version: '3.10'
 
-      - name: Install yt-dlp + ffmpeg
+      - name: Install ffmpeg
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg
-          pip install yt-dlp
 
-      - name: Write cookies
-        env:
-          YT_COOKIES: ${{ secrets.YT_COOKIES }}
-        run: |
-          if [ -n "$YT_COOKIES" ]; then
-            printf '%s' "$YT_COOKIES" > cookies.txt
-            echo "✅ cookies.txt likha ($(wc -l < cookies.txt) lines)"
-          else
-            echo "⚠️ YT_COOKIES secret nahi hai — cookies ke bina try"
-          fi
-
-      - name: Download YouTube + split into 5-sec clips
+      - name: Download via Vid Kraken + split into 5-sec clips
         id: split
         env:
           YOUTUBE_URL: ${{ inputs.youtube_url }}
+          VIDKRAKEN_API_KEY: ${{ secrets.VIDKRAKEN_API_KEY }}
         run: |
           python3 -c '
-          import os, subprocess, glob, json
+          import os, json, time, subprocess, glob, requests
 
           url = os.environ["YOUTUBE_URL"]
-          cookies = "cookies.txt" if os.path.exists("cookies.txt") else None
+          api_key = os.environ["VIDKRAKEN_API_KEY"]
+          headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
 
-          def build_cmd(strategy):
-              base = [
-                  "yt-dlp",
-                  "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-                  "--merge-output-format", "mp4",
-                  "--no-warnings",
-                  "-o", "source.mp4",
-              ]
-              if cookies:
-                  base += ["--cookies", cookies]
-              if strategy == 1:
-                  base += ["--extractor-args", "youtube:player_client=android,web"]
-              elif strategy == 2:
-                  base += ["--extractor-args", "youtube:player_client=tv_embedded"]
-              elif strategy == 3:
-                  base += ["--extractor-args", "youtube:player_client=ios"]
-              elif strategy == 4:
-                  base += [
-                      "--user-agent",
-                      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                      "--referer", "https://www.youtube.com/",
-                      "--extractor-args", "youtube:player_client=web",
-                  ]
-              base += [url]
-              return base
+          # Step 1: Submit download job (1080p)
+          print("⬇️ Vid Kraken ko download job bhej rahe hain...")
+          r = requests.post(
+              "https://vidkraken.com/api/v2/download",
+              headers=headers,
+              json={"url": url, "format": "1080"},
+              timeout=60,
+          )
+          r.raise_for_status()
+          job = r.json()
+          job_id = job.get("jobId")
+          print(f"✅ Job submitted: {job_id} | title: {job.get(\"title\", \"?\")}")
 
-          downloaded = False
-          for s in range(1, 5):
-              print(f"⬇️ Download try {s}/4...")
-              r = subprocess.run(build_cmd(s), capture_output=True, text=True)
-              if r.returncode == 0 and os.path.exists("source.mp4"):
-                  size_mb = os.path.getsize("source.mp4") / 1024 / 1024
-                  print(f"✅ Downloaded: {size_mb:.1f} MB")
-                  downloaded = True
+          # Step 2: Poll until COMPLETED
+          download_url = None
+          for attempt in range(1, 121):  # max 10 min (5s * 120)
+              time.sleep(5)
+              s = requests.get(
+                  f"https://vidkraken.com/api/v2/download/{job_id}",
+                  headers=headers,
+                  timeout=60,
+              )
+              s.raise_for_status()
+              status = s.json()
+              st = status.get("status")
+              print(f"   ⏳ Poll {attempt}: {st}")
+              if st == "COMPLETED":
+                  download_url = status.get("downloadUrl")
                   break
-              print(f"   ⚠️ Try {s} fail: {r.stderr[-200:]}")
+              if st == "FAILED":
+                  raise SystemExit(f"❌ Vid Kraken job fail: {status.get(\"errorCode\")}")
 
-          if not downloaded:
-              raise SystemExit("❌ Sab download strategies fail — cookies check karo")
+          if not download_url:
+              raise SystemExit("❌ Download URL nahi mila (timeout)")
 
-          # Split into 5-sec clips
+          # Step 3: Download file from CDN
+          print("⬇️ CDN se file download kar rahe hain...")
+          with requests.get(download_url, stream=True, timeout=300) as resp:
+              resp.raise_for_status()
+              with open("source.mp4", "wb") as f:
+                  for chunk in resp.iter_content(8192):
+                      f.write(chunk)
+          size_mb = os.path.getsize("source.mp4") / 1024 / 1024
+          print(f"✅ Downloaded: {size_mb:.1f} MB")
+
+          # Step 4: Split into 5-sec clips
           os.makedirs("clips", exist_ok=True)
           pattern = os.path.join("clips", "clip_%04d.mp4")
           cmd = [
